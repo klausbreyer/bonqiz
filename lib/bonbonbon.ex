@@ -145,9 +145,10 @@ defmodule KeypadPrinter do
   2) STDIN (works on macOS) when `KBD_DEV` is not set.
 
   Behavior:
-  - Digits are collected into a buffer; if more than 5 digits are typed, only the first 5 are kept.
-  - When '+' is pressed, the current buffered number is committed and the next number can be entered.
-  - When Enter is pressed, the buffered number (if any) is committed, the receipt is generated, and printed.
+  - A Rechenaufgabe (addition/subtraction, result 0–20) is printed on start.
+  - Digits are collected into a buffer.
+  - Enter evaluates the answer, prints feedback (RICHTIG/FALSCH), then prints the next problem.
+  - Empty Enter is ignored.
 
   Printer:
   - If `PRINTER_DEV` is set (e.g. /dev/usb/lp0), output is written there.
@@ -159,7 +160,7 @@ defmodule KeypadPrinter do
     mix run --no-halt
 
   Usage (macOS test mode):
-    mix run -e "KeypadPrinter.CLI.main()"
+    make run-local
   """
 
   use GenServer
@@ -168,9 +169,6 @@ defmodule KeypadPrinter do
 
   # Normal Enter (KEY_ENTER) and Keypad Enter (KEY_KPENTER)
   @enter_codes MapSet.new([28, 96])
-
-  # Keypad Plus is usually KEY_KPPLUS = 78
-  @plus_codes MapSet.new([78])
 
   # Numpad digits mapping (common Linux evdev codes)
   @kp_map %{
@@ -197,13 +195,16 @@ defmodule KeypadPrinter do
 
     {pfd, printer_label} = open_printer(printer)
 
+    problem = Rechner.generate_problem()
+    print_receipt(pfd, Rechner.format_problem_page(problem))
+
     state = %{
       mode: mode,
       kfd: nil,
       pfd: pfd,
       printer_label: printer_label,
       buf: "",
-      numbers: []
+      current_problem: problem
     }
 
     case mode do
@@ -216,19 +217,18 @@ defmodule KeypadPrinter do
             {:error, reason} -> raise "Cannot open keyboard device #{kbd}: #{inspect(reason)}"
           end
 
-        IO.puts("[keypad_printer] evdev input from #{kbd}")
-        IO.puts("[keypad_printer] output to #{printer_label}")
-        IO.puts("[keypad_printer] digits -> buffer, '+' commits, Enter prints")
-        IO.puts("[keypad_printer] READY (booted) ✅")
-        IO.puts("[keypad_printer] debug: printing key events (type/code/value)")
+        IO.puts("[rechner] evdev input from #{kbd}")
+        IO.puts("[rechner] output to #{printer_label}")
+        IO.puts("[rechner] READY (booted) ✅")
+        IO.puts("[rechner] debug: printing key events (type/code/value)")
 
         send(self(), :read)
         {:ok, %{state | kfd: kfd}}
 
       :stdin ->
-        IO.puts("[keypad_printer] stdin mode")
-        IO.puts("[keypad_printer] output to #{printer_label}")
-        IO.puts("[keypad_printer] type digits, then '+' to commit, Enter to print")
+        IO.puts("[rechner] stdin mode")
+        IO.puts("[rechner] output to #{printer_label}")
+        IO.puts("[rechner] Aufgabe: #{Rechner.problem_string(problem)}")
 
         send(self(), :stdin_loop)
         {:ok, state}
@@ -243,7 +243,7 @@ defmodule KeypadPrinter do
   def handle_info(:read, state = %{mode: :evdev}) do
     case read_event(state.kfd) do
       {:ok, {type, code, value}} ->
-        IO.puts("[keypad_printer] event type=#{type} code=#{code} value=#{value}")
+        IO.puts("[rechner] event type=#{type} code=#{code} value=#{value}")
         state = handle_key(type, code, value, state)
         send(self(), :read)
         {:noreply, state}
@@ -257,7 +257,7 @@ defmodule KeypadPrinter do
         {:noreply, state}
 
       {:error, reason} ->
-        IO.puts("[keypad_printer] read error: #{inspect(reason)}")
+        IO.puts("[rechner] read error: #{inspect(reason)}")
         Process.send_after(self(), :read, 200)
         {:noreply, state}
     end
@@ -269,52 +269,32 @@ defmodule KeypadPrinter do
 
   @impl true
   def handle_info(:stdin_loop, state = %{mode: :stdin}) do
-    # Simple prompt loop that works everywhere:
-    # - user types digits (or digits+"+") and presses Enter
-    # - empty line triggers printing
     input =
-      IO.gets("Eingabe (digits, digits+, oder leer=print): ")
+      IO.gets("Antwort: ")
       |> to_string()
       |> String.trim()
 
-    cond do
-      input == "" ->
-        state = print_and_reset(state)
-        send(self(), :stdin_loop)
-        {:noreply, state}
+    state =
+      if String.match?(input, ~r/^\d+$/) do
+        state |> buffer_digits(input) |> handle_enter()
+      else
+        state
+      end
 
-      String.ends_with?(input, "+") ->
-        digits = String.trim_trailing(input, "+")
-        state = commit_digits(digits, state)
-        send(self(), :stdin_loop)
-        {:noreply, state}
-
-      true ->
-        # Treat as digits (no commit yet) – user can type another line with '+' or empty to print.
-        state = buffer_digits(input, state)
-        send(self(), :stdin_loop)
-        {:noreply, state}
-    end
+    send(self(), :stdin_loop)
+    {:noreply, state}
   end
 
   # key press value: 1 = press, 0 = release, 2 = repeat
   defp handle_key(@type_key, code, 1, state) do
     cond do
       MapSet.member?(@enter_codes, code) ->
-        IO.puts("[keypad_printer] ENTER (code=#{code})")
-        # Enter prints: commit current buffer (if any), then print receipt.
-        state
-        |> commit_buffer_if_any()
-        |> print_and_reset()
-
-      MapSet.member?(@plus_codes, code) ->
-        IO.puts("[keypad_printer] PLUS (code=#{code})")
-        # '+' commits the current buffered number and starts a new one.
-        commit_buffer_if_any(state)
+        IO.puts("[rechner] ENTER (code=#{code})")
+        handle_enter(state)
 
       digit = @kp_map[code] ->
-        IO.puts("[keypad_printer] digit #{digit} (code=#{code})")
-        buffer_digits(digit, state)
+        IO.puts("[rechner] digit #{digit} (code=#{code})")
+        buffer_digits(state, digit)
 
       true ->
         state
@@ -323,58 +303,47 @@ defmodule KeypadPrinter do
 
   defp handle_key(_type, _code, _value, state), do: state
 
-  # Keep only first 5 digits in the buffer.
-  defp buffer_digits(digits, state) when is_binary(digits) do
+  defp handle_enter(%{buf: ""} = state) do
+    IO.puts("[rechner] leere Eingabe → neue Aufgabe")
+    next = Rechner.generate_problem()
+    print_receipt(state.pfd, Rechner.format_problem_page(next))
+    IO.puts("[rechner] Aufgabe: #{Rechner.problem_string(next)}")
+    %{state | current_problem: next}
+  end
+
+  defp handle_enter(state) do
+    guessed = String.to_integer(state.buf)
+    {_, _, _, answer} = state.current_problem
+    correct = guessed == answer
+
+    IO.puts("[rechner] Eingabe=#{guessed}, Antwort=#{answer}, richtig=#{correct}")
+
+    print_receipt(state.pfd, Rechner.format_feedback_page(correct, state.current_problem))
+
+    next = Rechner.generate_problem()
+    print_receipt(state.pfd, Rechner.format_problem_page(next))
+
+    IO.puts("[rechner] Aufgabe: #{Rechner.problem_string(next)}")
+
+    %{state | buf: "", current_problem: next}
+  end
+
+  # Keep only first 3 digits in the buffer (answers are 0–20).
+  defp buffer_digits(state, digits) when is_binary(digits) do
     digits = String.replace(digits, ~r/\D+/, "")
 
     if digits == "" do
       state
     else
-      new_buf = (state.buf <> digits) |> String.slice(0, 5)
+      new_buf = (state.buf <> digits) |> String.slice(0, 3)
       %{state | buf: new_buf}
     end
   end
 
-  defp commit_buffer_if_any(state) do
-    if state.buf == "" do
-      state
-    else
-      num = String.to_integer(state.buf)
-      IO.puts("[keypad_printer] committed #{num}")
-      %{state | numbers: [num | state.numbers], buf: ""}
-    end
-  end
-
-  defp commit_digits(digits, state) do
-    state
-    |> buffer_digits(digits)
-    |> commit_buffer_if_any()
-  end
-
-  defp print_and_reset(state) do
-    numbers = Enum.reverse(state.numbers)
-
-    if numbers == [] do
-      IO.puts("[keypad_printer] nothing to print")
-      %{state | numbers: [], buf: ""}
-    else
-      receipt = Bonbonbon.generate_receipt(numbers)
-      print_receipt(state.pfd, receipt)
-      IO.puts("[keypad_printer] printed #{length(numbers)} lines, total=#{Enum.sum(numbers)}")
-      %{state | numbers: [], buf: ""}
-    end
-  end
-
-  defp print_receipt(:stdout, receipt) do
-    IO.puts("\n" <> receipt <> "\n\n\n\n\n\n")
-  end
-
-  defp print_receipt(pfd, receipt) do
-    IO.binwrite(pfd, "\n" <> receipt <> "\n\n\n\n\n\n")
-  end
+  defp print_receipt(:stdout, text), do: IO.puts(text)
+  defp print_receipt(pfd, text), do: IO.binwrite(pfd, text)
 
   defp open_printer(nil) do
-    # Default for dev on macOS: just print to stdout
     {:stdout, "STDOUT"}
   end
 
